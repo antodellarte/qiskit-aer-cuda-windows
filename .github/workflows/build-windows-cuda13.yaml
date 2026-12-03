@@ -1,0 +1,306 @@
+name: Build Windows CUDA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-cuda-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CUDA_VERSION: "13.5.0"   # CUDA 13+ richiede C++17 e /Zc:preprocessor su MSVC
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    runs-on: windows-2022   # VS 2022 (MSVC 19.44); VS 2026 fallisce con Conan
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clean previous outputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($p in @("dist", "_skbuild", "build", "build-venv", "wheel-inspect",
+                           "build.log", "elf.log", "ptx.log")) {
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+          }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.7"
+          architecture: x64
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@6008063726ffe3309d1b22e413d9e88fed91a2f2 # v0.2.29
+        id: cuda-toolkit
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          # In CUDA 13 Thrust/CUB fanno parte di CCCL
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","cusolver","cusolver_dev","cusparse","cusparse_dev","cccl","cuobjdump"]'
+
+      - name: Verify CUDA toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = $env:CUDA_PATH
+          if (!$root) { throw "CUDA_PATH is not set" }
+          Write-Host "CUDA_PATH = $root"
+          foreach ($f in @("bin\nvcc.exe", "bin\cuobjdump.exe")) {
+            if (!(Test-Path (Join-Path $root $f))) { throw "Missing $f in $root" }
+          }
+          if (!(Get-ChildItem (Join-Path $root "bin") -Filter "cudart64_13.dll" -Recurse -ErrorAction SilentlyContinue)) {
+            throw "cudart64_13.dll not found under $root"
+          }
+          $ver = & (Join-Path $root "bin\nvcc.exe") --version | Out-String
+          Write-Host $ver
+          if ($ver -notmatch 'release 13\.5') { throw "nvcc is not CUDA 13.5" }
+
+      - name: Create CUDA junction (no spaces)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $cudaRoot = $env:CUDA_PATH
+          $junction = "C:\CUDA135"
+
+          if (!(Test-Path "$cudaRoot\bin\nvcc.exe")) {
+            throw "nvcc.exe not found in $cudaRoot"
+          }
+
+          if (Test-Path $junction) {
+            $item = Get-Item $junction -Force
+            if ($item.LinkType -ne "Junction") {
+              throw "$junction exists but is not a junction"
+            }
+            cmd /c rmdir "$junction"
+          }
+
+          cmd /c mklink /J "$junction" "$cudaRoot"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create CUDA junction"
+          }
+
+          "CUDA_PATH=$junction" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "$junction\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+          Get-Item $junction -Force | Format-List FullName,LinkType,Target
+          & "$junction\bin\nvcc.exe" --version
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Set MSVC preprocessor flag for CUDA 13
+        shell: pwsh
+        run: |
+          "CL=/Zc:preprocessor" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Create build environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          python -m venv build-venv
+          if ($LASTEXITCODE -ne 0) { throw "venv creation failed" }
+          $py = ".\build-venv\Scripts\python.exe"
+
+          & $py -m pip install --upgrade pip setuptools wheel
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed" }
+
+          if (Test-Path requirements-dev.txt) {
+            & $py -m pip install -r requirements-dev.txt
+            if ($LASTEXITCODE -ne 0) { throw "requirements-dev install failed" }
+          }
+
+          # CMake 4 e' rifiutato da scikit-build/Conan; Aer richiede pybind11 >= 3.0
+          # (native_enum.h) e Conan 1.x.
+          & $py -m pip install "cmake<4" ninja "scikit-build>=0.11.0" "pybind11>=3.0" "conan<2.0.0"
+          if ($LASTEXITCODE -ne 0) { throw "build dependencies install failed" }
+
+          & $py -m pip list
+
+          $scripts = (Resolve-Path ".\build-venv\Scripts").Path
+          Add-Content -Path $env:GITHUB_PATH -Value $scripts
+
+      - name: Fetch and patch fmt 10.2.1 for NVCC 13.5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          # Scarica fmt 10.2.1 nella cache Conan, cosi' il file da patchare esiste
+          # prima della build di Aer.
+          conan profile new default --detect --force
+          if ($LASTEXITCODE -ne 0) { throw "conan profile detect failed" }
+
+          $tmp = Join-Path $env:RUNNER_TEMP "fmt-prefetch"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Push-Location $tmp
+          conan install fmt/10.2.1@ --build=missing
+          $rc = $LASTEXITCODE
+          Pop-Location
+          if ($rc -ne 0) { throw "conan install fmt/10.2.1 failed" }
+
+          $conanHome = (conan config home | Select-Object -First 1).Trim()
+          $dataDir = Join-Path $conanHome "data\fmt\10.2.1"
+          if (!(Test-Path $dataDir)) { throw "Conan cache for fmt not found: $dataDir" }
+
+          $new = @'
+          constexpr auto fractional_part_rounding_thresholds(int index) -> uint32_t {
+            constexpr uint32_t thresholds[8] = {
+                0x9999999a, 0x828f5c29, 0x80418938, 0x80068db9,
+                0x8000a7c6, 0x800010c7, 0x800001ae, 0x8000002b
+            };
+            return thresholds[index];
+          }
+          '@
+          # rimuove l'indentazione dell'here-string YAML
+          $new = (($new -split "`r?`n") | ForEach-Object { $_ -replace '^          ', '' }) -join "`n"
+          $new = $new.TrimEnd()
+
+          $pattern = '(?s)constexpr auto fractional_part_rounding_thresholds\(int index\) -> uint32_t \{.*?\[index\];\s*\}'
+          $files = @(Get-ChildItem $dataDir -Recurse -Filter format.h -File |
+            Where-Object { $_.DirectoryName -match 'fmt$' })
+          if ($files.Count -lt 1) { throw "No fmt format.h found under $dataDir" }
+
+          $patched = 0
+          foreach ($f in $files) {
+            $text = [IO.File]::ReadAllText($f.FullName)
+            if ($text -match 'thresholds\[8\]') { Write-Host "Already patched: $($f.FullName)"; continue }
+            if ($text -notmatch 'fractional_part_rounding_thresholds') { continue }
+            $out = [regex]::Replace($text, $pattern, { param($m) $new })
+            if ($out -eq $text) { throw "Patch did not change $($f.FullName)" }
+            [IO.File]::WriteAllText($f.FullName, $out, (New-Object Text.UTF8Encoding($false)))
+            $patched++
+            Write-Host "Patched: $($f.FullName)"
+          }
+          if ($patched -lt 1) { Write-Host "No unpatched format.h found (all already patched)" }
+
+          foreach ($f in $files) {
+            $text = [IO.File]::ReadAllText($f.FullName)
+            if (($text -match 'fractional_part_rounding_thresholds') -and ($text -notmatch 'thresholds\[8\]')) {
+              throw "Patch verification failed: $($f.FullName)"
+            }
+          }
+
+      - name: Build CUDA wheel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $py = (Resolve-Path ".\build-venv\Scripts\python.exe").Path
+
+          Write-Host "cmake in use: $((Get-Command cmake).Source)"
+          Write-Host "CL = $env:CL"
+          Write-Host "CUDA_PATH = $env:CUDA_PATH"
+          & "$env:CUDA_PATH\bin\nvcc.exe" --version
+
+          $buildArgs = @(
+            "setup.py", "bdist_wheel", "--build-type=Release", "--",
+            "-G", "Ninja",
+            "-DAER_THRUST_BACKEND=CUDA",
+            "-DCUDA_TOOLKIT_ROOT_DIR=C:/CUDA135",
+            "-DAER_CUDA_ARCH=7.5;8.6;8.9;12.0+PTX"
+          )
+
+          & $py @buildArgs 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            throw "CUDA wheel build failed; inspect build.log"
+          }
+
+          $arch = Select-String build.log -Pattern 'CMAKE_CUDA_ARCHITECTURES' | Select-Object -First 1
+          Write-Host "Detected: $($arch.Line)"
+          if (!$arch -or $arch.Line -notmatch '75;86;89;120') {
+            throw "Unexpected CMAKE_CUDA_ARCHITECTURES (expected 75;86;89;120)"
+          }
+
+      - name: Inspect CUDA architectures in wheel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $wheels = @(Get-ChildItem dist -Filter *.whl -File)
+          if ($wheels.Count -ne 1) { throw "Expected exactly one wheel in dist; found $($wheels.Count)" }
+          $wheel = $wheels[0]
+          Write-Host "Wheel: $($wheel.Name)"
+          if ($wheel.Name -notmatch 'cp314') { throw "Wheel is not cp314: $($wheel.Name)" }
+
+          $inspectDir = Join-Path $PWD "wheel-inspect"
+          New-Item -ItemType Directory -Force -Path $inspectDir | Out-Null
+
+          & .\build-venv\Scripts\python.exe -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" $wheel.FullName $inspectDir
+          if ($LASTEXITCODE -ne 0) { throw "Could not extract wheel for inspection" }
+
+          $extension = Get-ChildItem $inspectDir -Recurse -Filter *.pyd -File |
+            Where-Object { $_.Name -match 'controller_wrappers' } |
+            Select-Object -First 1
+          if (!$extension) { throw "Aer controller_wrappers extension was not found inside the wheel" }
+
+          $cuobjdump = Get-Command cuobjdump -ErrorAction SilentlyContinue
+          if (!$cuobjdump) { throw "cuobjdump was not found in PATH" }
+
+          & $cuobjdump.Source --list-elf $extension.FullName 2>&1 | Tee-Object -FilePath elf.log
+          if ($LASTEXITCODE -ne 0) { throw "cuobjdump --list-elf failed" }
+
+          & $cuobjdump.Source --list-ptx $extension.FullName 2>&1 | Tee-Object -FilePath ptx.log
+          if ($LASTEXITCODE -ne 0) { throw "cuobjdump --list-ptx failed" }
+
+          $elf = Get-Content elf.log -Raw
+          $ptx = Get-Content ptx.log -Raw
+
+          foreach ($architecture in @("sm_75", "sm_86", "sm_89", "sm_120")) {
+            if ($elf -notmatch [regex]::Escape($architecture)) {
+              throw "Missing ELF architecture: $architecture"
+            }
+          }
+
+          # cuobjdump elenca il PTX come "xxx.sm_120.ptx" (non "compute_120")
+          if ($ptx -notmatch 'sm_120|compute_120') {
+            throw "Missing PTX for architecture 120"
+          }
+
+          Write-Host "Wheel contains the requested CUDA architecture targets."
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wheels = @(Get-ChildItem dist -Filter *.whl -File)
+          if ($wheels.Count -ne 1) {
+            throw "Expected exactly one wheel in dist; found $($wheels.Count)"
+          }
+
+          $wheel = $wheels[0]
+          $hash = (Get-FileHash $wheel.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($wheel.Name)" | Set-Content (Join-Path $wheel.DirectoryName "SHA256SUMS.txt") -Encoding ascii
+          Write-Host "SHA256: $hash  $($wheel.Name)"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiskit-aer-windows-cuda135-cp314
+          path: |
+            dist/*.whl
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiskit-aer-windows-cuda135-cp314-logs
+          path: |
+            build.log
+            elf.log
+            ptx.log
+          if-no-files-found: ignore
+          retention-days: 30
